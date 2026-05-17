@@ -23,6 +23,7 @@ from argoverse.map_representation.map_api import ArgoverseMap
 from torch_geometric.data import Data
 from torch_geometric.data import Dataset
 from tqdm import tqdm
+import pickle
 
 from utils import TemporalData
 
@@ -81,7 +82,7 @@ class ArgoverseV1Dataset(Dataset):
             torch.save(data, os.path.join(self.processed_dir, str(kwargs['seq_id']) + '.pt'))
 
     def len(self) -> int:
-        return len(self._raw_file_names)
+        return len(self._raw_file_names) // 10
 
     def get(self, idx) -> Data:
         return torch.load(self.processed_paths[idx])

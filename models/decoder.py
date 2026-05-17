@@ -109,15 +109,29 @@ class MLPDecoder(nn.Module):
             nn.Linear(self.hidden_size, self.hidden_size),
             nn.LayerNorm(self.hidden_size),
             nn.ReLU(inplace=True),
-            nn.Linear(self.hidden_size, self.future_steps * 2))
+            nn.Linear(self.hidden_size, self.future_steps * 2 // 3))
+        self.t_aggr = nn.Sequential(
+            nn.Linear(self.input_size + self.hidden_size, self.hidden_size),
+            nn.LayerNorm(self.hidden_size),
+            nn.ReLU(inplace=True))
+        self.target = nn.Sequential(
+            nn.Linear(self.hidden_size, self.hidden_size),
+            nn.LayerNorm(self.hidden_size),
+            nn.ReLU(inplace=True),
+            nn.Linear(self.hidden_size, 2))
         if uncertain:
             self.scale = nn.Sequential(
                 nn.Linear(self.hidden_size, self.hidden_size),
                 nn.LayerNorm(self.hidden_size),
                 nn.ReLU(inplace=True),
-                nn.Linear(self.hidden_size, self.future_steps * 2))
+                nn.Linear(self.hidden_size, self.future_steps * 2 // 3))
+            self.target_scale = nn.Sequential(
+                nn.Linear(self.hidden_size, self.hidden_size),
+                nn.LayerNorm(self.hidden_size),
+                nn.ReLU(inplace=True),
+                nn.Linear(self.hidden_size, 2))
         self.pi = nn.Sequential(
-            nn.Linear(self.hidden_size + self.input_size, self.hidden_size),
+            nn.Linear(self.hidden_size * 3, self.hidden_size),
             nn.LayerNorm(self.hidden_size),
             nn.ReLU(inplace=True),
             nn.Linear(self.hidden_size, self.hidden_size),
@@ -128,14 +142,21 @@ class MLPDecoder(nn.Module):
 
     def forward(self,
                 local_embed: torch.Tensor,
-                global_embed: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        pi = self.pi(torch.cat((local_embed.expand(self.num_modes, *local_embed.shape),
-                                global_embed), dim=-1)).squeeze(-1).t()
-        out = self.aggr_embed(torch.cat((global_embed, local_embed.expand(self.num_modes, *local_embed.shape)), dim=-1))
+                global_embed: torch.Tensor,
+                target_embed: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        n_target = target_embed.shape[-2]
+        
+        # pi = self.pi(torch.cat((local_embed.expand(self.num_modes, n_target, *local_embed.shape).permute(0, 2, 1, 3),target_embed), dim=-1)).squeeze(-1).t()
+        out = self.aggr_embed(torch.cat((global_embed, local_embed.expand(self.num_modes, n_target, *local_embed.shape).permute(0, 2, 1, 3)), dim=-1))
         loc = self.loc(out).view(self.num_modes, -1, self.future_steps, 2)  # [F, N, H, 2]
+        t_out = self.t_aggr(torch.cat((target_embed, local_embed.expand(self.num_modes, n_target, *local_embed.shape).permute(0, 2, 1, 3)), dim=-1))
+        pi = self.pi(t_out.view(self.num_modes, -1, self.hidden_size * 3)).squeeze(-1).t()
+        t = self.target(t_out)
         if self.uncertain:
             scale = F.elu_(self.scale(out), alpha=1.0).view(self.num_modes, -1, self.future_steps, 2) + 1.0
             scale = scale + self.min_scale  # [F, N, H, 2]
-            return torch.cat((loc, scale), dim=-1), pi  # [F, N, H, 4], [N, F]
+            t_scale = F.elu_(self.target_scale(t_out), alpha=1.0) + 1.0
+            t_scale = t_scale + self.min_scale
+            return torch.cat((loc, scale), dim=-1), pi, torch.cat((t, t_scale), dim=-1)  # [F, N, H, 4], [N, F]
         else:
-            return loc, pi  # [F, N, H, 2], [N, F]
+            return loc, pi, t  # [F, N, H, 2], [N, F]

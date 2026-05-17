@@ -1,0 +1,17 @@
+TSD Codebase Notice
+===================
+
+This repository contains the implementation used for the TSD paper:
+"Improving Partially Observed Trajectories Forecasting by Target-driven Self-Distillation Learning".
+
+Parts of this codebase are adapted from the open-source HiVT implementation.
+The original copyright and license headers in adapted source files are retained
+as required by the Apache License 2.0.
+
+We thank Zikang Zhou and the HiVT authors for their excellent work and
+open-source implementation:
+https://github.com/ZikangZhou/HiVT
+
+TSD-specific additions include target-driven prediction modifications,
+random partial-observation training, and multi-scale Gaussian-kernel MK-MMD
+self-distillation for aligning full- and partial-observation representations.

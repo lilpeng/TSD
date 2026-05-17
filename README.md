@@ -1,104 +1,118 @@
-# HiVT: Hierarchical Vector Transformer for Multi-Agent Motion Prediction
-This repository contains the official implementation of [HiVT: Hierarchical Vector Transformer for Multi-Agent Motion Prediction](https://openaccess.thecvf.com/content/CVPR2022/papers/Zhou_HiVT_Hierarchical_Vector_Transformer_for_Multi-Agent_Motion_Prediction_CVPR_2022_paper.pdf) published in CVPR 2022.
+# TSD: Target-driven Self-Distillation for Partially Observed Trajectory Forecasting
 
-![](assets/overview.png)
+This repository contains the PyTorch implementation for the paper
+**Improving Partially Observed Trajectories Forecasting by Target-driven Self-Distillation Learning**.
 
-## Gettting Started
+TSD is a plug-and-play framework for improving motion forecasting robustness when historical trajectories are partially observed because of occlusion, tracking failure, or frame drops. This codebase currently provides the HiVT-based implementation used for TSD experiments on Argoverse 1.
 
-1\. Clone this repository:
-```
-git clone https://github.com/ZikangZhou/HiVT.git
-cd HiVT
-```
+## Method Components
 
-2\. Create a conda environment and install the dependencies:
-```
-conda create -n HiVT python=3.8
-conda activate HiVT
-conda install pytorch==1.8.0 cudatoolkit=11.1 -c pytorch -c conda-forge
-conda install pytorch-geometric==1.7.2 -c rusty1s -c conda-forge
-conda install pytorch-lightning==1.5.2 -c conda-forge
-```
+- **Environment-prior-guided target generation**: the decoder predicts target points that guide multimodal trajectory prediction.
+- **Dual-branch self-distillation**: during training, the model jointly processes full observations and randomly masked partial observations with shared parameters.
+- **Multi-scale Gaussian MK-MMD alignment**: intermediate full/partial representations are aligned using multi-scale Gaussian-kernel MMD instead of simple mean matching.
+- **Training-only partial branch**: the partial branch is used for self-distillation during training; inference uses the standard forecasting network.
 
-3\. Download [Argoverse Motion Forecasting Dataset v1.1](https://www.argoverse.org/av1.html). After downloading and extracting the tar.gz files, the dataset directory should be organized as follows:
-```
-/path/to/dataset_root/
-├── train/
-|   └── data/
-|       ├── 1.csv
-|       ├── 2.csv
-|       ├── ...
-└── val/
-    └── data/
-        ├── 1.csv
-        ├── 2.csv
-        ├── ...
+## Repository Layout
+
+```text
+.
+|-- train.py                         # Training entry point
+|-- eval.py                          # Validation/evaluation entry point
+|-- models/
+|   |-- hivt.py                      # HiVT-TSD model, target prediction, self-distillation, MK-MMD
+|   |-- decoder.py                   # Target-guided decoder
+|   |-- global_interactor.py         # Global interaction and target embedding layers
+|   `-- local_encoder.py             # Local trajectory encoder
+|-- datasets/argoverse_v1_dataset.py # Argoverse 1 preprocessing
+|-- datamodules/                     # PyTorch Lightning datamodule
+|-- losses/                          # Laplace NLL and soft-target CE losses
+|-- metrics/                         # ADE/FDE/MR metrics
+|-- assets/                          # Figures for documentation
+|-- requirements.txt                 # Python dependencies
+|-- LICENSE                          # Apache-2.0 license
+`-- NOTICE                           # TSD and upstream-code notice
 ```
 
-4\. Install [Argoverse 1 API](https://github.com/argoai/argoverse-api).
+## Installation
+
+Create a Python environment and install dependencies:
+
+```bash
+pip install -r requirements.txt
+```
+
+Install the PyTorch and PyG wheels that match your CUDA version if the generic installation does not select the correct build:
+
+```bash
+pip install torch torchvision
+pip install torch-geometric
+```
+
+This implementation uses the Argoverse 1 forecasting API:
+
+```bash
+pip install argoverse
+```
+
+## Data
+
+Download and organize Argoverse 1 forecasting data under a root directory such as:
+
+```text
+/path/to/argoverse1/
+|-- train/data/*.csv
+|-- val/data/*.csv
+`-- test_obs/data/*.csv
+```
+
+Processed `.pt` files are generated automatically under each split's `processed/` directory on first use.
 
 ## Training
 
-To train HiVT-64:
-```
-python train.py --root /path/to/dataset_root/ --embed_dim 64
+Train a baseline HiVT-style model:
+
+```bash
+python train.py \
+  --root /path/to/argoverse1 \
+  --embed_dim 64 \
+  --gpus 1
 ```
 
-To train HiVT-128:
-```
-python train.py --root /path/to/dataset_root/ --embed_dim 128
+Train HiVT-TSD with dual-branch self-distillation and MK-MMD alignment:
+
+```bash
+python train.py \
+  --root /path/to/argoverse1 \
+  --embed_dim 64 \
+  --gpus 1 \
+  --distill
 ```
 
-**Note**: When running the training script for the first time, it will take several hours to preprocess the data (~3.5 hours on my machine). Training on an RTX 2080 Ti GPU takes 35-40 minutes per epoch.
+Important implementation details:
 
-During training, the checkpoints will be saved in `lightning_logs/` automatically. To monitor the training process:
-```
-tensorboard --logdir lightning_logs/
-```
+- `--distill` enables the full/partial shared-parameter training branch in `models/hivt.py`.
+- Random partial observations are generated by `HiVT.random_mask(...)`.
+- MK-MMD is implemented by `HiVT._multi_scale_gaussian_mmd(...)` with scales `{0.25, 0.5, 1, 2, 4}`.
+- The current MMD weight is `0.0005` in `training_step`.
 
 ## Evaluation
 
-To evaluate the prediction performance:
-```
-python eval.py --root /path/to/dataset_root/ --batch_size 32 --ckpt_path /path/to/your_checkpoint.ckpt
-```
+Validate a trained checkpoint:
 
-## Pretrained Models
-
-We provide the pretrained HiVT-64 and HiVT-128 in [checkpoints/](checkpoints). You can evaluate the pretrained models using the aforementioned evaluation command, or have a look at the training process via TensorBoard:
-```
-tensorboard --logdir checkpoints/
+```bash
+python eval.py \
+  --root /path/to/argoverse1 \
+  --ckpt_path /path/to/checkpoint.ckpt \
+  --gpus 1
 ```
 
-## Results
+The validation step applies the repository's partial-observation masking policy before computing ADE, FDE, and MR.
 
-### Quantitative Results
+## Notes
 
-For this repository, the expected performance on Argoverse 1.1 validation set is:
+- Checkpoints, logs, processed data, and local third-party source copies are intentionally excluded from the repository.
+- This repository retains upstream license headers where code was adapted from open-source HiVT, and TSD-specific changes are documented in this README and `NOTICE`.
 
-| Models | minADE | minFDE | MR |
-| :--- | :---: | :---: | :---: |
-| HiVT-64 | 0.69 | 1.03 | 0.10 |
-| HiVT-128 | 0.66 | 0.97 | 0.09 |
+## Acknowledgements
 
-### Qualitative Results
-
-![](assets/visualization.png)
-
-## Citation
-
-If you found this repository useful, please consider citing our work:
-
-```
-@inproceedings{zhou2022hivt,
-  title={HiVT: Hierarchical Vector Transformer for Multi-Agent Motion Prediction},
-  author={Zhou, Zikang and Ye, Luyao and Wang, Jianping and Wu, Kui and Lu, Kejie},
-  booktitle={Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)},
-  year={2022}
-}
-```
-
-## License
-
-This repository is licensed under [Apache 2.0](LICENSE).
-
+This codebase builds on the excellent open-source implementation of [HiVT](https://github.com/ZikangZhou/HiVT). We sincerely thank the authors for releasing their code and making it available to the community.

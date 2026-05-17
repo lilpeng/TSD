@@ -1,0 +1,10 @@
+torch
+torchvision
+pytorch-lightning
+torchmetrics
+torch-geometric
+argoverse
+numpy
+pandas
+tqdm
+

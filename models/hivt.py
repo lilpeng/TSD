@@ -25,6 +25,8 @@ from models import GlobalInteractor
 from models import LocalEncoder
 from models import MLPDecoder
 from utils import TemporalData
+import copy
+import random
 
 
 class HiVT(pl.LightningModule):
@@ -46,6 +48,7 @@ class HiVT(pl.LightningModule):
                  lr: float,
                  weight_decay: float,
                  T_max: int,
+                 distill: bool = False,
                  **kwargs) -> None:
         super(HiVT, self).__init__()
         self.save_hyperparameters()
@@ -57,6 +60,9 @@ class HiVT(pl.LightningModule):
         self.lr = lr
         self.weight_decay = weight_decay
         self.T_max = T_max
+        self.num_layers = num_global_layers
+        self.embed_dim = embed_dim
+        self.distill = distill
 
         self.local_encoder = LocalEncoder(historical_steps=historical_steps,
                                           node_dim=node_dim,
@@ -87,7 +93,7 @@ class HiVT(pl.LightningModule):
         self.minFDE = FDE()
         self.minMR = MR()
 
-    def forward(self, data: TemporalData):
+    def forward(self, data: TemporalData, output_feat: bool = False):
         if self.rotate:
             rotate_mat = torch.empty(data.num_nodes, 2, 2, device=self.device)
             sin_vals = torch.sin(data['rotate_angles'])
@@ -103,33 +109,121 @@ class HiVT(pl.LightningModule):
             data['rotate_mat'] = None
 
         local_embed = self.local_encoder(data=data)
-        global_embed = self.global_interactor(data=data, local_embed=local_embed)
-        y_hat, pi = self.decoder(local_embed=local_embed, global_embed=global_embed)
-        return y_hat, pi
+        global_embed, target_embed = self.global_interactor(data=data, local_embed=local_embed)
+        y_hat, pi, t_hat = self.decoder(local_embed=local_embed, global_embed=global_embed, target_embed=target_embed)
+        if output_feat:
+            return y_hat, pi, t_hat, local_embed, global_embed, target_embed
+        else:
+            return y_hat, pi, t_hat
+
+    @staticmethod
+    def _flatten_mmd_features(feat: torch.Tensor) -> torch.Tensor:
+        return feat.reshape(-1, feat.size(-1))
+
+    def _multi_scale_gaussian_mmd(self,
+                                  source: torch.Tensor,
+                                  target: torch.Tensor,
+                                  scales=(0.25, 0.5, 1.0, 2.0, 4.0),
+                                  eps: float = 1e-6) -> torch.Tensor:
+        source = self._flatten_mmd_features(source)
+        target = self._flatten_mmd_features(target)
+        if source.size(0) == 0 or target.size(0) == 0:
+            return source.new_zeros(())
+
+        with torch.no_grad():
+            combined = torch.cat([source, target], dim=0)
+            pairwise_dist = torch.cdist(combined, combined, p=2).pow(2)
+            positive_dist = pairwise_dist[pairwise_dist > 0]
+            if positive_dist.numel() == 0:
+                base_bandwidth = pairwise_dist.new_tensor(1.0)
+            else:
+                base_bandwidth = positive_dist.median()
+            base_bandwidth = base_bandwidth.clamp_min(eps)
+
+        xx_dist = torch.cdist(source, source, p=2).pow(2)
+        yy_dist = torch.cdist(target, target, p=2).pow(2)
+        xy_dist = torch.cdist(source, target, p=2).pow(2)
+
+        mmd = source.new_zeros(())
+        for scale in scales:
+            bandwidth = (base_bandwidth * scale).clamp_min(eps)
+            gamma = 1.0 / (2.0 * bandwidth)
+            mmd = mmd + torch.exp(-gamma * xx_dist).mean()
+            mmd = mmd + torch.exp(-gamma * yy_dist).mean()
+            mmd = mmd - 2.0 * torch.exp(-gamma * xy_dist).mean()
+        return mmd
 
     def training_step(self, data, batch_idx):
-        y_hat, pi = self(data)
+        
+        if self.distill:
+            y_hat, pi, t_hat, local_embed, global_embed, target_embed = self(data, output_feat=True)
+            aug_data = self.random_mask(data, mask_all=True)
+            aug_y_hat, aug_pi, aug_t_hat, aug_local_embed, aug_global_embed, aug_target_embed = self(aug_data, output_feat=True)
+        else:
+            y_hat, pi, t_hat = self(data)
+        
+        steps = (torch.arange(self.num_layers) + 1) * (int(self.future_steps / self.num_layers))
         reg_mask = ~data['padding_mask'][:, self.historical_steps:]
         valid_steps = reg_mask.sum(dim=-1)
         cls_mask = valid_steps > 0
-        l2_norm = (torch.norm(y_hat[:, :, :, : 2] - data.y, p=2, dim=-1) * reg_mask).sum(dim=-1)  # [F, N]
+        target_mask = reg_mask[:, steps-1]
+        l2_norm = (torch.norm(t_hat[..., :2] - data.y[:, steps - 1, :], p=2, dim=-1) * target_mask).sum(dim=-1)
+        # l2_norm = (torch.norm(y_hat[:, :, :, : 2] - data.y, p=2, dim=-1) * reg_mask).sum(dim=-1)  # [F, N]
         best_mode = l2_norm.argmin(dim=0)
         y_hat_best = y_hat[best_mode, torch.arange(data.num_nodes)]
+        t_hat_best = t_hat[best_mode, torch.arange(data.num_nodes)]
         reg_loss = self.reg_loss(y_hat_best[reg_mask], data.y[reg_mask])
+        target_loss = self.reg_loss(t_hat_best[target_mask], data.y[:, steps - 1, :][target_mask])
         soft_target = F.softmax(-l2_norm[:, cls_mask] / valid_steps[cls_mask], dim=0).t().detach()
         cls_loss = self.cls_loss(pi[cls_mask], soft_target)
-        loss = reg_loss + cls_loss
+        
+        if self.distill:
+            # aug_reg_mask = ~aug_data['padding_mask'][:, self.historical_steps:]
+            # aug_valid_steps = aug_reg_mask.sum(dim=-1)
+            # aug_cls_mask = aug_valid_steps > 0
+            # aug_target_mask = aug_reg_mask[:, steps-1]
+            # aug_l2_norm = (torch.norm(aug_t_hat[..., :2] - aug_data.y[:, steps - 1, :], p=2, dim=-1) * aug_target_mask).sum(dim=-1)
+            # aug_best_mode = aug_l2_norm.argmin(dim=0)
+            aug_y_hat_best = aug_y_hat[best_mode, torch.arange(data.num_nodes)]
+            aug_t_hat_best = aug_t_hat[best_mode, torch.arange(data.num_nodes)]
+            aug_reg_loss = self.reg_loss(aug_y_hat_best[reg_mask], data.y[reg_mask])
+            aug_target_loss = self.reg_loss(aug_t_hat_best[target_mask], data.y[:, steps - 1, :][target_mask])
+            aug_soft_target = F.softmax(-l2_norm[:, cls_mask] / valid_steps[cls_mask], dim=0).t().detach()
+            aug_cls_loss = self.cls_loss(aug_pi[cls_mask], aug_soft_target)
+            mmd_loss = self._multi_scale_gaussian_mmd(local_embed, aug_local_embed) \
+                + self._multi_scale_gaussian_mmd(global_embed, aug_global_embed) \
+                + self._multi_scale_gaussian_mmd(target_embed, aug_target_embed)
+            # kl_loss = F.kl_div(F.log_softmax(pi[cls_mask], dim=0), F.softmax(aug_pi[aug_cls_mask], dim=0), reduction='batchmean') + \
+                # F.kl_div(F.log_softmax(aug_pi[aug_cls_mask], dim=0), F.softmax(pi[cls_mask], dim=0), reduction='batchmean')
+            aug_loss = aug_reg_loss + aug_cls_loss + aug_target_loss
+        
+            loss = reg_loss + cls_loss + target_loss + aug_loss + 0.0005 * mmd_loss
+        else:
+            loss = reg_loss + cls_loss + target_loss
+    
         self.log('train_reg_loss', reg_loss, prog_bar=True, on_step=True, on_epoch=True, batch_size=1)
+        self.log('train_cls_loss', cls_loss, prog_bar=True, on_step=True, on_epoch=True, batch_size=1)
+        self.log('train_target_loss', target_loss, prog_bar=True, on_step=True, on_epoch=True, batch_size=1)
         return loss
 
     def validation_step(self, data, batch_idx):
-        y_hat, pi = self(data)
+        data = self.random_mask(data)
+        
+        y_hat, pi, t_hat = self(data)
+        steps = (torch.arange(self.num_layers) + 1) * (int(self.future_steps / self.num_layers))
         reg_mask = ~data['padding_mask'][:, self.historical_steps:]
-        l2_norm = (torch.norm(y_hat[:, :, :, : 2] - data.y, p=2, dim=-1) * reg_mask).sum(dim=-1)  # [F, N]
+        target_mask = reg_mask[:, steps-1]
+        l2_norm = (torch.norm(t_hat[..., :2] - data.y[:, steps - 1, :], p=2, dim=-1) * target_mask).sum(dim=-1)
+        # l2_norm = (torch.norm(y_hat[:, :, :, : 2] - data.y, p=2, dim=-1) * reg_mask).sum(dim=-1)  # [F, N]
         best_mode = l2_norm.argmin(dim=0)
         y_hat_best = y_hat[best_mode, torch.arange(data.num_nodes)]
+        t_hat_best = t_hat[best_mode, torch.arange(data.num_nodes)]
         reg_loss = self.reg_loss(y_hat_best[reg_mask], data.y[reg_mask])
+        target_loss = F.mse_loss(t_hat_best[..., :2], data.y[:, steps - 1, :], reduction='none').sum(dim=-1) * target_mask
+        target_loss = target_loss.sum(dim=0) / target_mask.sum(dim=0).clamp_(min=1)
+        target_loss = target_loss.mean()
         self.log('val_reg_loss', reg_loss, prog_bar=True, on_step=False, on_epoch=True, batch_size=1)
+        self.log('val_target_loss', target_loss, prog_bar=True, on_step=False, on_epoch=True, batch_size=1)
 
         y_hat_agent = y_hat[:, data['agent_index'], :, : 2]
         y_agent = data.y[data['agent_index']]
@@ -142,6 +236,36 @@ class HiVT(pl.LightningModule):
         self.log('val_minADE', self.minADE, prog_bar=True, on_step=False, on_epoch=True, batch_size=y_agent.size(0))
         self.log('val_minFDE', self.minFDE, prog_bar=True, on_step=False, on_epoch=True, batch_size=y_agent.size(0))
         self.log('val_minMR', self.minMR, prog_bar=True, on_step=False, on_epoch=True, batch_size=y_agent.size(0))
+    
+    def random_mask(self, data, historical_steps=20, random_length=False, random_interpolate=False, mask_all=False):
+        m = 1
+        n = historical_steps
+        new_data=copy.deepcopy(data)
+        if mask_all:
+            random_mask = torch.rand(new_data['x'].size(0), new_data['x'].size(1)) < 0.5
+            random_mask = random_mask.to(new_data['x'].device)
+            new_data['x'][random_mask] = 0.0
+            new_data['padding_mask'][:, :historical_steps] = new_data['padding_mask'][:, :historical_steps] | random_mask
+        else:
+            batch_size = len(new_data['agent_index'])
+            for bz_idx in range(batch_size):
+                idx = new_data['agent_index'][bz_idx]
+                if random_length:
+                    valid_observation_length=random.randint(m, n)
+                else:
+                    valid_observation_length=20
+                if random_interpolate:
+                    indices = torch.arange(0, historical_steps - 1)
+                    shuffle = torch.randperm(historical_steps - 1)
+                    set_zeros = indices[shuffle][:historical_steps - valid_observation_length]
+                else:
+                    indices = torch.arange(0, historical_steps - 1)
+                    set_zeros = indices[:historical_steps - valid_observation_length]
+                new_data['x'][idx][set_zeros] = new_data['x'][idx][set_zeros].fill_(0)
+                new_data['padding_mask'][idx][set_zeros] = new_data['padding_mask'][idx][set_zeros].fill_(True)
+        # new_data['bos_mask'][:, 0] = ~new_data['padding_mask'][:, 0]
+        # new_data['bos_mask'][:, 1: historical_steps] = new_data['padding_mask'][:, : historical_steps-1] & ~new_data['padding_mask'][:, 1: historical_steps]
+        return new_data
 
     def configure_optimizers(self):
         decay = set()

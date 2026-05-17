@@ -34,6 +34,7 @@ if __name__ == '__main__':
     parser.add_argument('--max_epochs', type=int, default=64)
     parser.add_argument('--monitor', type=str, default='val_minFDE', choices=['val_minADE', 'val_minFDE', 'val_minMR'])
     parser.add_argument('--save_top_k', type=int, default=5)
+    parser.add_argument('--distill', action='store_true', help='Whether to distill')
     parser = HiVT.add_model_specific_args(parser)
     args = parser.parse_args()
 
